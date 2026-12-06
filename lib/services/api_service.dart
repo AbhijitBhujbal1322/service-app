@@ -1,6 +1,4 @@
-
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:http/http.dart' as http;
 
@@ -28,10 +26,80 @@ class ApiService {
     return _request('PATCH', route, body: body);
   }
 
+  // Upload any file (e.g. expense receipt) with a custom field name.
+  static Future<Map<String, dynamic>> uploadFile(
+      String route, {
+        required String filePath,
+        required String fieldName,
+        Map<String, String> fields = const {},
+      }) async {
+    final token = await AuthService.getToken();
+    final request = http.MultipartRequest(
+      'POST',
+      Uri.parse('${ApiConfig.baseUrl}?route=$route'),
+    );
+
+    request.headers.addAll({
+      'Accept': 'application/json',
+      if (token.isNotEmpty) 'Authorization': 'Bearer $token',
+    });
+    request.fields.addAll(fields);
+    request.files.add(await http.MultipartFile.fromPath(fieldName, filePath));
+
+    final response = await http.Response.fromStream(await request.send());
+    final decoded = jsonDecode(response.body);
+
+    if (decoded is! Map<String, dynamic>) {
+      throw Exception('Invalid server response');
+    }
+
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw Exception(decoded['message'] ?? 'Upload failed (${response.statusCode})');
+    }
+
+    return decoded;
+  }
+
+  // Upload file bytes (e.g. a PDF picked with file_picker) with a custom field name.
+  static Future<Map<String, dynamic>> uploadBytes(
+      String route, {
+        required List<int> bytes,
+        required String fileName,
+        required String fieldName,
+      }) async {
+    final token = await AuthService.getToken();
+    final request = http.MultipartRequest(
+      'POST',
+      Uri.parse('${ApiConfig.baseUrl}?route=$route'),
+    );
+
+    request.headers.addAll({
+      'Accept': 'application/json',
+      if (token.isNotEmpty) 'Authorization': 'Bearer $token',
+    });
+    request.files.add(
+      http.MultipartFile.fromBytes(fieldName, bytes, filename: fileName),
+    );
+
+    final response = await http.Response.fromStream(await request.send());
+    final decoded = jsonDecode(response.body);
+
+    if (decoded is! Map<String, dynamic>) {
+      throw Exception('Invalid server response');
+    }
+
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw Exception(decoded['message'] ?? 'Upload failed (${response.statusCode})');
+    }
+
+    return decoded;
+  }
+
   // Upload one ticket photo using multipart/form-data.
   static Future<Map<String, dynamic>> uploadPhoto(
       String route, {
         required String filePath,
+        Map<String, String> fields = const {},
       }) async {
     final token = await AuthService.getToken();
 
@@ -46,6 +114,9 @@ class ApiService {
       if (token.isNotEmpty)
         'Authorization': 'Bearer $token',
     });
+
+    // Extra form fields, e.g. photo type before/after (SRV-34)
+    request.fields.addAll(fields);
 
     // PHP backend expects the multipart field name: photo
     request.files.add(

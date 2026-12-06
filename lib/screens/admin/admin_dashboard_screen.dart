@@ -36,12 +36,18 @@ class AdminDashboardScreen extends StatelessWidget {
     final totalRequests =
         dashboardData?['total_tickets'] ?? tickets.length;
 
-    final resolvedCount = counts['Resolved'] ?? 0;
+    final resolvedCount =
+        (counts['Resolved'] ?? 0) + (counts['Closed'] ?? 0);
 
     final activeJobsCount =
         (counts['Assigned'] ?? 0) +
+            (counts['Accepted'] ?? 0) +
             (counts['Scheduled'] ?? 0) +
-            (counts['In Progress'] ?? 0);
+            (counts['On The Way'] ?? 0) +
+            (counts['On Site'] ?? 0) +
+            (counts['In Progress'] ?? 0) +
+            (counts['On Hold'] ?? 0) +
+            (counts['Revisit'] ?? 0);
 
     final technicianCount =
         dashboardData?['active_technicians'] ?? 0;
@@ -789,11 +795,29 @@ class _StatusBadge extends StatelessWidget {
       case 'Resolved':
         statusColor = const Color(0xFF159B79);
         break;
+      case 'Closed':
+        statusColor = const Color(0xFF475569);
+        break;
+      case 'Revisit':
+        statusColor = const Color(0xFFB45309);
+        break;
+      case 'On The Way':
+        statusColor = const Color(0xFF2B8FD6);
+        break;
+      case 'On Site':
+        statusColor = const Color(0xFF0E9F8E);
+        break;
       case 'In Progress':
         statusColor = const Color(0xFFD99432);
         break;
+      case 'On Hold':
+        statusColor = const Color(0xFFC2410C);
+        break;
       case 'Assigned':
         statusColor = const Color(0xFF3978C5);
+        break;
+      case 'Accepted':
+        statusColor = const Color(0xFF16B8A6);
         break;
       case 'Scheduled':
         statusColor = const Color(0xFF8066C8);

@@ -56,7 +56,6 @@ class _TechnicianManagementScreenState
     final name = result['name']!.trim();
     final email = result['email']!.trim();
     final phone = result['phone']!.trim();
-    final specialization = result['specialization']!.trim();
     final password = result['password']?.trim() ?? '';
 
     final duplicate = widget.technicians.any((item) {
@@ -172,7 +171,7 @@ class _TechnicianManagementScreenState
 
     final activeJobs = widget.tickets.where((ticket) {
       return ticket.assignedTo == name &&
-          ticket.status != 'Resolved' &&
+          !ticket.isCompleted &&
           ticket.status != 'Cancelled';
     }).length;
 
@@ -474,13 +473,13 @@ class _TechnicianManagementScreenState
 
                 final assignedJobs = widget.tickets.where((ticket) {
                   return ticket.assignedTo == name &&
-                      ticket.status != 'Resolved' &&
+                      !ticket.isCompleted &&
                       ticket.status != 'Cancelled';
                 }).length;
 
                 final resolvedJobs = widget.tickets.where((ticket) {
                   return ticket.assignedTo == name &&
-                      ticket.status == 'Resolved';
+                      ticket.isCompleted;
                 }).length;
 
                 return Container(

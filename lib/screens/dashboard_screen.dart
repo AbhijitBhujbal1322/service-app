@@ -33,8 +33,8 @@ class DashboardScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final open = _count('Open');
-    final active = _count('Assigned') + _count('In Progress');
-    final resolved = _count('Resolved');
+    final active = _count('Assigned') + _count('Accepted') + _count('On The Way') + _count('On Site') + _count('In Progress') + _count('On Hold');
+    final resolved = _count('Resolved') + _count('Closed');
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(18, 16, 18, 28),

@@ -29,18 +29,31 @@ class _MyJobsScreenState extends State<MyJobsScreen> {
   // FILTER LOGIC - ORIGINAL LOGIC PRESERVED
   List<RepairTicket> get filteredTickets {
     final activeTickets = widget.tickets
-        .where((ticket) => ticket.status != 'Resolved')
+        .where((ticket) => !ticket.isCompleted)
         .toList();
 
     switch (selectedFilter) {
-      case 'Assigned':
+      case 'New':
+      // Assigned to me but not accepted yet (SRV-20)
         return activeTickets
-            .where((ticket) => ticket.status == 'Assigned')
+            .where((ticket) =>
+        ticket.acceptedAt.isEmpty &&
+            (ticket.status == 'Assigned' ||
+                ticket.status == 'Scheduled'))
+            .toList();
+
+      case 'Accepted':
+        return activeTickets
+            .where((ticket) =>
+        ticket.acceptedAt.isNotEmpty &&
+            (ticket.status == 'Accepted' ||
+                ticket.status == 'Scheduled'))
             .toList();
 
       case 'In Progress':
         return activeTickets
-            .where((ticket) => ticket.status == 'In Progress')
+            .where((ticket) => const ['On The Way', 'On Site', 'In Progress', 'On Hold']
+            .contains(ticket.status))
             .toList();
 
       default:
@@ -53,11 +66,13 @@ class _MyJobsScreenState extends State<MyJobsScreen> {
     final jobs = filteredTickets;
 
     final activeJobsCount = widget.tickets
-        .where((ticket) => ticket.status != 'Resolved')
+        .where((ticket) => !ticket.isCompleted)
         .length;
 
+    // Same statuses as the In Progress filter below.
     final inProgressCount = widget.tickets
-        .where((ticket) => ticket.status == 'In Progress')
+        .where((ticket) => const ['On The Way', 'On Site', 'In Progress', 'On Hold']
+        .contains(ticket.status))
         .length;
 
     return Scaffold(
@@ -151,7 +166,7 @@ class _MyJobsScreenState extends State<MyJobsScreen> {
             Wrap(
               spacing: 9,
               runSpacing: 9,
-              children: ['All', 'Assigned', 'In Progress'].map((filter) {
+              children: ['All', 'New', 'Accepted', 'In Progress'].map((filter) {
                 final isSelected = selectedFilter == filter;
 
                 return ChoiceChip(
@@ -550,11 +565,32 @@ class _MyJobsScreenState extends State<MyJobsScreen> {
       case 'Assigned':
         return const Color(0xFF356AE6);
 
+      case 'Accepted':
+        return const Color(0xFF16B8A6);
+
+      case 'Scheduled':
+        return const Color(0xFF8066C8);
+
+      case 'On The Way':
+        return const Color(0xFF2B8FD6);
+
+      case 'On Site':
+        return const Color(0xFF0E9F8E);
+
       case 'In Progress':
         return const Color(0xFFE58A28);
 
+      case 'On Hold':
+        return const Color(0xFFC2410C);
+
       case 'Resolved':
         return const Color(0xFF15945B);
+
+      case 'Closed':
+        return const Color(0xFF475569);
+
+      case 'Revisit':
+        return const Color(0xFFB45309);
 
       default:
         return mutedColor;

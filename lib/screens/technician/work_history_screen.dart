@@ -21,7 +21,7 @@ class WorkHistoryScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     // Existing resolved ticket filter - unchanged.
     final resolvedTickets = tickets
-        .where((ticket) => ticket.status == 'Resolved')
+        .where((ticket) => ticket.isCompleted)
         .toList();
 
     return Scaffold(

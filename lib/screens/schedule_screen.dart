@@ -24,7 +24,7 @@ class ScheduleScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final pending =
-    tickets.where((ticket) => ticket.status != 'Resolved').toList();
+    tickets.where((ticket) => !ticket.isCompleted).toList();
 
     return Container(
       color: backgroundColor,

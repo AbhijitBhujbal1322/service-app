@@ -1,12 +1,23 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../data/technician_store.dart';
 import '../models/repair_ticket.dart';
 import '../services/api_service.dart';
 import '../services/auth_service.dart';
+import '../services/offline_store.dart';
+import '../services/push_service.dart';
 import 'admin/admin_dashboard_screen.dart';
+import 'admin/create_ticket_screen.dart';
+import 'admin/reports_screen.dart';
+import 'admin/sla_screen.dart';
+import 'admin/spares_screen.dart';
+import 'admin/staff_screen.dart';
 import 'admin/technician_management_screen.dart';
+import 'expenses_screen.dart';
 import 'login_screen.dart';
+import 'notifications_screen.dart';
 import 'profile_screen.dart';
 import 'repair_requests_screen.dart';
 import 'schedule_screen.dart';
@@ -32,10 +43,8 @@ class ServiceHomePage extends StatefulWidget {
 class _ServiceHomePageState extends State<ServiceHomePage> {
   // Premium Navy + Teal theme
   static const Color navyColor = Color(0xFF172B4D);
-  static const Color navyDarkColor = Color(0xFF10213D);
   static const Color tealColor = Color(0xFF16B8A6);
   static const Color backgroundColor = Color(0xFFF4F7FB);
-  static const Color textColor = Color(0xFF26354D);
   static const Color mutedColor = Color(0xFF8491A5);
 
   late String role;
@@ -53,6 +62,10 @@ class _ServiceHomePageState extends State<ServiceHomePage> {
 
   bool isDashboardLoading = false;
   String dashboardError = '';
+
+  // Notifications badge (SRV-56)
+  int unreadNotifications = 0;
+  Timer? notificationTimer;
 
   List<String> get technicianNames => [
     'Unassigned',
@@ -73,6 +86,132 @@ class _ServiceHomePageState extends State<ServiceHomePage> {
     }
 
     loadTickets();
+
+    loadUnreadNotifications();
+
+    // Push notifications on the phone (SRV-56).
+    PushService.start(
+      onMessage: (title, body) {
+        loadUnreadNotifications();
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(body.isEmpty ? title : '$title: $body'),
+            behavior: SnackBarBehavior.floating,
+            action: SnackBarAction(label: 'View', onPressed: openNotifications),
+          ),
+        );
+      },
+      onOpen: (ticketId) {
+        if (ticketId == null) {
+          openNotifications();
+        } else {
+          openTicketById(ticketId);
+        }
+      },
+    );
+
+    notificationTimer = Timer.periodic(
+      const Duration(seconds: 60),
+          (_) {
+        loadUnreadNotifications();
+        OfflineStore.flush(); // send offline changes when internet is back
+      },
+    );
+  }
+
+  @override
+  void dispose() {
+    notificationTimer?.cancel();
+    super.dispose();
+  }
+
+  // ============================================================
+  // NOTIFICATIONS (SRV-56)
+  // ============================================================
+
+  Future<void> loadUnreadNotifications() async {
+    try {
+      final response = await ApiService.get('notifications&limit=1');
+      final count = int.tryParse(
+        '${response['data']?['unread_count'] ?? 0}',
+      ) ??
+          0;
+
+      if (!mounted || count == unreadNotifications) return;
+
+      setState(() => unreadNotifications = count);
+    } catch (e) {
+      debugPrint('NOTIFICATION COUNT ERROR: $e');
+    }
+  }
+
+  // Admin tools (SRV-12, SRV-38, SRV-50, SRV-04): create ticket, spares, SLA, staff.
+  Future<void> openAdminTool(String tool) async {
+    if (tool == 'create') {
+      final created = await Navigator.of(context).push<bool>(
+        MaterialPageRoute(builder: (_) => const CreateTicketScreen()),
+      );
+      if (created == true && mounted) {
+        await loadTickets();
+        await loadDashboard();
+      }
+      return;
+    }
+
+    if (tool == 'sla') {
+      final ticketId = await Navigator.of(context).push<int>(
+        MaterialPageRoute(builder: (_) => const SlaScreen()),
+      );
+      await openTicketById(ticketId);
+      return;
+    }
+
+    final Widget screen = switch (tool) {
+      'spares' => const SparesScreen(),
+      'reports' => const ReportsScreen(),
+      'expenses' => ExpensesScreen(isAdmin: role == 'Admin'),
+      _ => const StaffScreen(),
+    };
+
+    await Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => screen),
+    );
+  }
+
+  Future<void> openNotifications() async {
+    final ticketId = await Navigator.of(context).push<int>(
+      MaterialPageRoute(builder: (_) => const NotificationsScreen()),
+    );
+
+    if (!mounted) return;
+
+    await loadUnreadNotifications();
+
+    await openTicketById(ticketId);
+  }
+
+  // Reloads the list and opens the ticket with this database ID.
+  Future<void> openTicketById(int? ticketId) async {
+    if (ticketId == null || !mounted) return;
+
+    await loadTickets();
+
+    if (!mounted) return;
+
+    final matches = tickets.where((ticket) => ticket.backendId == ticketId);
+
+    if (matches.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('This ticket is no longer in your list.'),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      return;
+    }
+
+    await openTicket(matches.first);
   }
 
   // ============================================================
@@ -108,6 +247,17 @@ class _ServiceHomePageState extends State<ServiceHomePage> {
         });
       }
 
+      // Send changes saved without internet first (SRV-57).
+      final refused = await OfflineStore.flush();
+      if (refused.isNotEmpty && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Some offline changes were not accepted: ${refused.join('; ')}'),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+
       final response = await ApiService.get('tickets');
 
       debugPrint('TICKETS FULL RESPONSE: $response');
@@ -135,6 +285,9 @@ class _ServiceHomePageState extends State<ServiceHomePage> {
         );
       }).toList();
 
+      // Keep a copy on the phone for offline use (SRV-57).
+      await OfflineStore.saveTickets(data['tickets'] as List);
+
       if (!mounted) return;
 
       setState(() {
@@ -145,6 +298,27 @@ class _ServiceHomePageState extends State<ServiceHomePage> {
       debugPrint('========== TICKETS API SUCCESS ==========');
     } catch (e) {
       debugPrint('TICKETS API ERROR: $e');
+
+      // No internet: show the job list saved on the phone (SRV-57).
+      if (OfflineStore.isNetworkError(e)) {
+        final cached = await OfflineStore.loadTickets();
+        final savedAt = await OfflineStore.savedAt();
+
+        if (cached.isNotEmpty && mounted) {
+          setState(() {
+            tickets = cached.map(RepairTicket.fromJson).toList();
+            ticketsError = '';
+          });
+
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('No internet. Showing jobs saved at $savedAt.'),
+              behavior: SnackBarBehavior.floating,
+            ),
+          );
+          return;
+        }
+      }
 
       if (mounted) {
         setState(() {
@@ -361,7 +535,15 @@ class _ServiceHomePageState extends State<ServiceHomePage> {
   // LOGOUT
   // ============================================================
 
-  void logout() {
+  // Logout: remove this phone from push, end the session on the server and
+  // clear the saved login (earlier only the screen changed).
+  Future<void> logout() async {
+    notificationTimer?.cancel();
+    await PushService.stop();
+    await AuthService.logout();
+
+    if (!mounted) return;
+
     Navigator.of(context).pushAndRemoveUntil(
       MaterialPageRoute(
         builder: (_) => const LoginScreen(),
@@ -733,22 +915,58 @@ class _ServiceHomePageState extends State<ServiceHomePage> {
         appBar: AppBar(
           title: _buildAppBarTitle(),
           actions: [
+            if (role == 'Admin')
+              PopupMenuButton<String>(
+                tooltip: 'Admin tools',
+                icon: const Icon(Icons.add_box_outlined, color: Colors.white),
+                onSelected: openAdminTool,
+                itemBuilder: (_) => const [
+                  PopupMenuItem(
+                    value: 'create',
+                    child: ListTile(leading: Icon(Icons.add_task_rounded), title: Text('New Ticket')),
+                  ),
+                  PopupMenuItem(
+                    value: 'sla',
+                    child: ListTile(leading: Icon(Icons.timer_outlined), title: Text('SLA & Escalations')),
+                  ),
+                  PopupMenuItem(
+                    value: 'reports',
+                    child: ListTile(leading: Icon(Icons.insights_outlined), title: Text('Reports & Incentives')),
+                  ),
+                  PopupMenuItem(
+                    value: 'expenses',
+                    child: ListTile(leading: Icon(Icons.receipt_long_outlined), title: Text('Expense Approvals')),
+                  ),
+                  PopupMenuItem(
+                    value: 'spares',
+                    child: ListTile(leading: Icon(Icons.handyman_outlined), title: Text('Spares Catalogue')),
+                  ),
+                  PopupMenuItem(
+                    value: 'staff',
+                    child: ListTile(leading: Icon(Icons.groups_outlined), title: Text('Staff & Areas')),
+                  ),
+                ],
+              ),
+            // Engineer: travel allowance, expenses and incentive (SRV-52 to SRV-54)
+            if (role != 'Admin')
+              IconButton(
+                tooltip: 'My expenses & incentive',
+                onPressed: () => openAdminTool('expenses'),
+                icon: const Icon(Icons.account_balance_wallet_outlined, color: Colors.white),
+              ),
             IconButton(
               tooltip: 'Notifications',
-              onPressed: () {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text(
-                      'Notifications will be connected later.',
-                    ),
-                    behavior: SnackBarBehavior.floating,
-                  ),
-                );
-              },
-              icon: const Icon(
-                Icons.notifications_none_rounded,
-                color: Colors.white,
-                size: 25,
+              onPressed: openNotifications,
+              icon: Badge(
+                isLabelVisible: unreadNotifications > 0,
+                label: Text(
+                  unreadNotifications > 99 ? '99+' : '$unreadNotifications',
+                ),
+                child: const Icon(
+                  Icons.notifications_none_rounded,
+                  color: Colors.white,
+                  size: 25,
+                ),
               ),
             ),
             const SizedBox(width: 8),

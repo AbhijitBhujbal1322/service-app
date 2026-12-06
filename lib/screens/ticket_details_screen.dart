@@ -9,11 +9,17 @@ import 'package:image_picker/image_picker.dart';
 import 'package:http/http.dart' as http;
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../data/technician_store.dart';
 import '../models/repair_ticket.dart';
 import '../services/api_service.dart';
 import '../services/auth_service.dart';
+import '../services/offline_store.dart';
+import '../widgets/attachments_section.dart';
+import '../widgets/checklist_section.dart';
+import '../widgets/serial_warranty_section.dart';
+import '../widgets/work_items_section.dart';
 
 class TicketDetailsScreen extends StatefulWidget {
   const TicketDetailsScreen({
@@ -45,6 +51,28 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
   static const Color muted = Color(0xFF8491A5);
   static const Color borderColor = Color(0xFFE7ECF3);
 
+  // Problem types for the diagnosis (SRV-33)
+  static const List<String> _diagnosisCategories = [
+    'Battery / power',
+    'Mechanical jam',
+    'Electronics / PCB',
+    'Connectivity / app',
+    'Installation issue',
+    'Physical damage',
+    'User training',
+    'Other',
+  ];
+
+  // Pause reasons (SRV-30). Must match PAUSE_REASONS in the backend tickets.php.
+  static const List<String> _pauseReasons = [
+    'Waiting for spare part',
+    'Customer not available',
+    'Customer approval needed',
+    'Break',
+    'Continue next day',
+    'Other',
+  ];
+
   final _formKey = GlobalKey<FormState>();
   final ImagePicker _imagePicker = ImagePicker();
 
@@ -55,13 +83,25 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
   late String _assignedTo;
   late List<String> _photoPaths;
 
+  // Photo path/URL -> 'before' / 'after' / 'other' (SRV-34)
+  late Map<String, String> _photoTypes;
+
+  // Diagnosis (SRV-33)
+  late final TextEditingController _rootCauseController;
+  String _diagnosisCategory = '';
+
   bool _saving = false;
   bool _completeDialogOpen = false;
   bool _scheduling = false;
+  bool _accepting = false;
+  bool _pausing = false;
+  bool _closing = false;
+  bool _openingReport = false;
+  bool _visitAction = false;
+  bool _autoAssigning = false;
 
   StreamSubscription<Position>? _positionSubscription;
   Position? _technicianPosition;
-  bool _locationLoading = false;
 
   List<LatLng> _routePoints = [];
   bool _routeLoading = false;
@@ -71,7 +111,15 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
 
   LatLng? _pendingRoutePoint;
 
+  // Route the engineer actually travelled (shown to Admin, SRV-27)
+  List<LatLng> _travelledRoute = [];
+
   bool get isAdmin => widget.role.toLowerCase() == 'admin';
+
+  // Checklist and serial can be changed only by the engineer at the site.
+  bool get _canEditSiteWork =>
+      !isAdmin &&
+          const ['On Site', 'In Progress', 'On Hold'].contains(widget.ticket.status);
 
   @override
   void initState() {
@@ -84,16 +132,30 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
     _status = widget.ticket.status;
     _assignedTo = widget.ticket.assignedTo;
     _photoPaths = List<String>.from(widget.ticket.photoPaths);
+    _photoTypes = Map<String, String>.from(widget.ticket.photoTypes);
+    _rootCauseController =
+        TextEditingController(text: widget.ticket.rootCause);
+    _diagnosisCategory = widget.ticket.diagnosisCategory;
 
     debugPrint('IS ADMIN: $isAdmin');
     debugPrint('TICKET STATUS: ${widget.ticket.status}');
 
-    if (!isAdmin && widget.ticket.status == 'In Progress') {
+    // Live GPS runs from journey start until the work is finished.
+    if (!isAdmin &&
+        const ['On The Way', 'On Site', 'In Progress']
+            .contains(widget.ticket.status)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
           debugPrint('STARTING TECHNICIAN LIVE TRACKING...');
           _startTechnicianLiveTracking();
         }
+      });
+    }
+
+    // Admin sees the route the engineer actually travelled (SRV-27).
+    if (isAdmin && widget.ticket.journeyStartedAt.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _loadTravelledRoute();
       });
     }
   }
@@ -105,6 +167,7 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
     _positionSubscription?.cancel();
     _notesController.dispose();
     _resolutionController.dispose();
+    _rootCauseController.dispose();
 
     super.dispose();
   }
@@ -301,7 +364,8 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
   // PHOTO SELECTION
   // ============================================================
 
-  Future<void> _pickPhotos() async {
+  // type: 'before' or 'after' (SRV-34)
+  Future<void> _pickPhotos(String type) async {
     if (_saving || _scheduling) return;
 
     try {
@@ -310,7 +374,10 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
       if (!mounted || selectedPhotos.isEmpty) return;
 
       setState(() {
-        _photoPaths.addAll(selectedPhotos.map((photo) => photo.path));
+        for (final photo in selectedPhotos) {
+          _photoPaths.add(photo.path);
+          _photoTypes[photo.path] = type;
+        }
       });
     } catch (e) {
       _showMessage('Unable to select photos: $e');
@@ -322,6 +389,7 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
     if (index < 0 || index >= _photoPaths.length) return;
 
     setState(() {
+      _photoTypes.remove(_photoPaths[index]);
       _photoPaths.removeAt(index);
     });
 
@@ -353,6 +421,9 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
     for (final path in pendingPhotos) {
       if (!mounted) return;
 
+      // Already waiting in the offline queue: it will be sent from there (SRV-57).
+      if (await OfflineStore.isQueuedFile(path)) continue;
+
       final file = File(path);
 
       if (!await file.exists()) {
@@ -364,6 +435,7 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
       final response = await ApiService.uploadPhoto(
         'tickets/${widget.ticket.backendId}/photos',
         filePath: path,
+        fields: {'type': _photoTypes[path] ?? 'other'},
       );
 
       debugPrint('PHOTO UPLOAD RESPONSE: $response');
@@ -396,10 +468,12 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
       if (index != -1) {
         setState(() {
           _photoPaths[index] = uploadedUrl;
+          _photoTypes[uploadedUrl] = _photoTypes.remove(path) ?? 'other';
         });
       }
 
       widget.ticket.photoPaths = List<String>.from(_photoPaths);
+      widget.ticket.photoTypes = Map<String, String>.from(_photoTypes);
 
       debugPrint('PHOTO UPLOAD SUCCESS: $uploadedUrl');
     }
@@ -526,11 +600,68 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
 
       debugPrint('SAVE WORK: Starting photo upload');
 
-      await _uploadPendingPhotos();
+      // No internet: notes and diagnosis wait on the phone (SRV-57).
+      var offline = false;
+
+      try {
+        await _uploadPendingPhotos();
+      } catch (e) {
+        if (!OfflineStore.isNetworkError(e)) rethrow;
+        offline = true;
+
+        // Photos not uploaded yet wait on the phone and go when internet is back.
+        for (final path in List<String>.from(_photoPaths)) {
+          if (path.startsWith('http://') || path.startsWith('https://')) continue;
+          await OfflineStore.enqueueUpload(
+            'tickets/${widget.ticket.backendId}/photos',
+            path,
+            {'type': _photoTypes[path] ?? 'other'},
+          );
+        }
+      }
 
       if (!mounted) return;
 
       debugPrint('SAVE WORK: Photo upload completed');
+
+      // Engineer: save notes and diagnosis on the server (SRV-33).
+      if (!isAdmin &&
+          !widget.ticket.isCompleted &&
+          widget.ticket.status != 'Cancelled') {
+        final route = 'tickets/${widget.ticket.backendId}';
+        final body = <String, dynamic>{
+          'work_notes': _notesController.text.trim(),
+          'root_cause': _rootCauseController.text.trim(),
+          if (_diagnosisCategory.isNotEmpty)
+            'diagnosis_category': _diagnosisCategory,
+        };
+
+        if (offline) {
+          await OfflineStore.enqueue('PATCH', route, body);
+        } else {
+          try {
+            final response = await ApiService.patch(route, body: body);
+
+            if (response['success'] != true) {
+              throw Exception(response['message'] ?? 'Unable to save diagnosis.');
+            }
+          } catch (e) {
+            if (!OfflineStore.isNetworkError(e)) rethrow;
+            offline = true;
+            await OfflineStore.enqueue('PATCH', route, body);
+          }
+        }
+      }
+
+      if (!mounted) return;
+
+      if (offline) {
+        _showMessage(
+          'No internet. Notes and photos are saved on the phone and will be '
+              'sent automatically when the internet is back.',
+          backgroundColor: Colors.orange,
+        );
+      }
 
       _applyCurrentFields();
 
@@ -554,7 +685,10 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
       ..assignedTo = _assignedTo
       ..notes = _notesController.text.trim()
       ..resolution = _resolutionController.text.trim()
-      ..photoPaths = List<String>.from(_photoPaths);
+      ..photoPaths = List<String>.from(_photoPaths)
+      ..photoTypes = Map<String, String>.from(_photoTypes)
+      ..diagnosisCategory = _diagnosisCategory
+      ..rootCause = _rootCauseController.text.trim();
   }
 
   // ============================================================
@@ -667,7 +801,7 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
   Future<void> _startVisit() async {
     if (isAdmin || _saving || _scheduling) return;
 
-    if (widget.ticket.status == 'Resolved' ||
+    if (widget.ticket.isCompleted ||
         widget.ticket.status == 'Cancelled') {
       return;
     }
@@ -706,6 +840,16 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
 
       if (widget.ticket.scheduledVisit.isEmpty) {
         _showMessage('Please schedule the visit first.');
+        return;
+      }
+
+      if (widget.ticket.acceptedAt.isEmpty) {
+        _showMessage('Accept the job before starting the visit.');
+        return;
+      }
+
+      if (widget.ticket.status != 'On Site') {
+        _showMessage('Check in at the customer site before starting work.');
         return;
       }
 
@@ -766,6 +910,969 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
   }
 
   // ============================================================
+  // TRAVELLED ROUTE (SRV-27)
+  // ============================================================
+
+  Future<void> _loadTravelledRoute() async {
+    if (widget.ticket.backendId <= 0) return;
+
+    try {
+      final response = await ApiService.get(
+        'tickets/${widget.ticket.backendId}/route',
+      );
+
+      final points = response['data']?['points'];
+      if (points is! List || !mounted) return;
+
+      setState(() {
+        _travelledRoute = points
+            .whereType<Map>()
+            .map((point) => LatLng(
+          (point['latitude'] as num).toDouble(),
+          (point['longitude'] as num).toDouble(),
+        ))
+            .toList();
+      });
+    } catch (e) {
+      debugPrint('TRAVELLED ROUTE ERROR: $e');
+    }
+  }
+
+  // ============================================================
+  // JOURNEY START + SITE CHECK-IN (SRV-26, SRV-28)
+  // ============================================================
+
+  // Current GPS position, or null (with a message) if GPS/permission is not available.
+  Future<Position?> _currentPosition() async {
+    if (!await Geolocator.isLocationServiceEnabled()) {
+      _showMessage('Please turn on GPS on your phone.');
+      return null;
+    }
+
+    var permission = await Geolocator.checkPermission();
+
+    if (permission == LocationPermission.denied) {
+      permission = await Geolocator.requestPermission();
+    }
+
+    if (permission == LocationPermission.denied ||
+        permission == LocationPermission.deniedForever) {
+      _showMessage('Location permission is required.');
+      return null;
+    }
+
+    return Geolocator.getCurrentPosition(
+      locationSettings: const LocationSettings(
+        accuracy: LocationAccuracy.high,
+      ),
+    );
+  }
+
+  String _errorText(Object e) {
+    return e.toString().replaceFirst('Exception: ', '');
+  }
+
+  Future<void> _startJourney() async {
+    if (isAdmin || _saving) return;
+
+    if (widget.ticket.acceptedAt.isEmpty) {
+      _showMessage('Accept the job before starting the journey.');
+      return;
+    }
+
+    if (widget.ticket.scheduledVisit.isEmpty) {
+      _showMessage('Please schedule the visit first.');
+      return;
+    }
+
+    setState(() => _saving = true);
+
+    try {
+      final position = await _currentPosition();
+      if (position == null || !mounted) return;
+
+      final response = await ApiService.post(
+        'tickets/${widget.ticket.backendId}/journey/start',
+        body: {
+          'latitude': position.latitude,
+          'longitude': position.longitude,
+        },
+      );
+
+      if (response['success'] != true) {
+        throw Exception(response['message'] ?? 'Unable to start journey.');
+      }
+
+      if (!mounted) return;
+
+      final ticketData = response['data']?['ticket'];
+
+      widget.ticket
+        ..status = ticketData?['status']?.toString() ?? 'On The Way'
+        ..journeyStartedAt = ticketData?['journey_started_at']?.toString() ??
+            DateTime.now().toString();
+      _status = widget.ticket.status;
+
+      await _startTechnicianLiveTracking();
+
+      _showMessage(
+        'Journey started. The customer can see that you are on the way.',
+        backgroundColor: const Color(0xFF20A46B),
+      );
+
+      widget.onSave(widget.ticket);
+    } catch (e) {
+      _showMessage('Unable to start journey: ${_errorText(e)}');
+    } finally {
+      if (mounted) {
+        setState(() => _saving = false);
+      }
+    }
+  }
+
+  Future<void> _checkIn() async {
+    if (isAdmin || _saving) return;
+
+    if (widget.ticket.status != 'On The Way') {
+      _showMessage('Start the journey before checking in.');
+      return;
+    }
+
+    // Send GPS points saved offline first, so the journey km is complete (SRV-57).
+    await OfflineStore.flush();
+    if (!mounted) return;
+
+    setState(() => _saving = true);
+
+    try {
+      final position = await _currentPosition();
+      if (position == null || !mounted) return;
+
+      final response = await ApiService.post(
+        'tickets/${widget.ticket.backendId}/checkin',
+        body: {
+          'latitude': position.latitude,
+          'longitude': position.longitude,
+        },
+      );
+
+      if (response['success'] != true) {
+        throw Exception(response['message'] ?? 'Unable to check in.');
+      }
+
+      if (!mounted) return;
+
+      final ticketData = response['data']?['ticket'];
+
+      widget.ticket
+        ..status = ticketData?['status']?.toString() ?? 'On Site'
+        ..checkedInAt = ticketData?['checked_in_at']?.toString() ??
+            DateTime.now().toString();
+      _status = widget.ticket.status;
+
+      _showMessage(
+        'Checked in at the site. You can start work now.',
+        backgroundColor: const Color(0xFF20A46B),
+      );
+
+      widget.onSave(widget.ticket);
+    } catch (e) {
+      // e.g. "You are 850 m away from the customer location..."
+      _showMessage(_errorText(e), backgroundColor: Colors.orange);
+    } finally {
+      if (mounted) {
+        setState(() => _saving = false);
+      }
+    }
+  }
+
+  // ============================================================
+  // CUSTOMER CONTACT (SRV-21)
+  // ============================================================
+
+  String _customerPhoneDigits() {
+    return widget.ticket.customerPhone.replaceAll(RegExp(r'[^0-9]'), '');
+  }
+
+  Future<void> _callCustomer() async {
+    final digits = _customerPhoneDigits();
+
+    if (digits.isEmpty) {
+      _showMessage('Customer phone number is not available.');
+      return;
+    }
+
+    try {
+      final opened = await launchUrl(Uri(scheme: 'tel', path: digits));
+
+      if (!opened) {
+        _showMessage('Unable to open the phone dialer.');
+        return;
+      }
+
+      _logCustomerContact('call');
+    } catch (e) {
+      _showMessage('Unable to open the phone dialer: $e');
+    }
+  }
+
+  Future<void> _whatsAppCustomer() async {
+    var digits = _customerPhoneDigits();
+
+    if (digits.isEmpty) {
+      _showMessage('Customer phone number is not available.');
+      return;
+    }
+
+    // Indian numbers: 10 digits (or 0 + 10 digits) get country code 91.
+    if (digits.length == 11 && digits.startsWith('0')) {
+      digits = digits.substring(1);
+    }
+    if (digits.length == 10) {
+      digits = '91$digits';
+    }
+
+    try {
+      final opened = await launchUrl(
+        Uri.parse('https://wa.me/$digits'),
+        mode: LaunchMode.externalApplication,
+      );
+
+      if (!opened) {
+        _showMessage('Unable to open WhatsApp.');
+        return;
+      }
+
+      _logCustomerContact('whatsapp');
+    } catch (e) {
+      _showMessage('Unable to open WhatsApp: $e');
+    }
+  }
+
+  // Saves the contact in the ticket history. A failure here must not block the call.
+  Future<void> _logCustomerContact(String channel) async {
+    if (widget.ticket.backendId <= 0) return;
+
+    try {
+      await ApiService.post(
+        'tickets/${widget.ticket.backendId}/contact',
+        body: {'channel': channel},
+      );
+    } catch (e) {
+      debugPrint('CONTACT LOG ERROR: $e');
+    }
+  }
+
+  // ============================================================
+  // ACCEPT / REJECT JOB (SRV-20)
+  // ============================================================
+
+  Future<void> _acceptTicket() async {
+    if (isAdmin || _saving || _accepting) return;
+
+    if (widget.ticket.backendId <= 0) {
+      _showMessage('Invalid ticket database ID.');
+      return;
+    }
+
+    setState(() => _accepting = true);
+
+    try {
+      final response = await ApiService.post(
+        'tickets/${widget.ticket.backendId}/accept',
+      );
+
+      if (response['success'] != true) {
+        throw Exception(response['message'] ?? 'Unable to accept job.');
+      }
+
+      if (!mounted) return;
+
+      final ticketData = response['data']?['ticket'];
+
+      setState(() {
+        widget.ticket
+          ..status = ticketData?['status']?.toString() ?? 'Accepted'
+          ..acceptedAt = ticketData?['accepted_at']?.toString() ??
+              DateTime.now().toString();
+        _status = widget.ticket.status;
+      });
+
+      _showMessage(
+        'Job accepted. The customer has been informed.',
+        backgroundColor: const Color(0xFF20A46B),
+      );
+
+      // onSave closes this sheet and reloads the job list.
+      widget.onSave(widget.ticket);
+    } catch (e) {
+      _showMessage('Unable to accept job: $e');
+    } finally {
+      if (mounted) {
+        setState(() => _accepting = false);
+      }
+    }
+  }
+
+  Future<void> _rejectTicket() async {
+    if (isAdmin || _saving || _accepting) return;
+
+    final reasonController = TextEditingController();
+
+    final reason = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          title: const Text('Reject this job?'),
+          content: TextField(
+            controller: reasonController,
+            autofocus: true,
+            maxLines: 3,
+            maxLength: 500,
+            decoration: const InputDecoration(
+              labelText: 'Reason',
+              hintText: 'e.g. Not in my area today',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () {
+                final text = reasonController.text.trim();
+                if (text.length < 3) return;
+                Navigator.of(dialogContext).pop(text);
+              },
+              child: const Text('Reject'),
+            ),
+          ],
+        );
+      },
+    );
+
+    reasonController.dispose();
+
+    if (reason == null || !mounted) return;
+
+    setState(() => _accepting = true);
+
+    try {
+      final response = await ApiService.post(
+        'tickets/${widget.ticket.backendId}/reject',
+        body: {'reason': reason},
+      );
+
+      if (response['success'] != true) {
+        throw Exception(response['message'] ?? 'Unable to reject job.');
+      }
+
+      if (!mounted) return;
+
+      // The job goes back to the Service admin, so it leaves the job list of this engineer.
+      widget.ticket
+        ..status = 'Received'
+        ..assignedTo = 'Unassigned'
+        ..acceptedAt = '';
+
+      _showMessage(
+        'Job rejected. The admin will reassign it.',
+        backgroundColor: navy,
+      );
+
+      // onSave closes this sheet and reloads the job list.
+      widget.onSave(widget.ticket);
+    } catch (e) {
+      _showMessage('Unable to reject job: $e');
+    } finally {
+      if (mounted) {
+        setState(() => _accepting = false);
+      }
+    }
+  }
+
+  // ============================================================
+  // COMPLETION OTP, CLOSURE AND SERVICE REPORT (SRV-43 to SRV-47)
+  // ============================================================
+
+  String _lastOtpError = '';
+
+  // Sends the OTP. Returns the server data, or null (with a message) on error.
+  Future<Map<String, dynamic>?> _sendCompletionOtp(
+      Map<String, dynamic> fields, {
+        bool quiet = false,
+      }) async {
+    try {
+      final response = await ApiService.post(
+        'tickets/${widget.ticket.backendId}/otp/send',
+        body: fields,
+      );
+
+      if (response['success'] != true) {
+        throw Exception(response['message'] ?? 'Unable to send the OTP.');
+      }
+
+      final data = response['data'];
+      return data is Map<String, dynamic> ? data : <String, dynamic>{};
+    } catch (e) {
+      _lastOtpError = _errorText(e);
+      if (!quiet) {
+        _showMessage(_lastOtpError, backgroundColor: Colors.orange);
+      }
+      return null;
+    }
+  }
+
+  Future<void> _openServiceReport() async {
+    if (_openingReport) return;
+
+    setState(() => _openingReport = true);
+
+    try {
+      final response = await ApiService.get(
+        'tickets/${widget.ticket.backendId}/report',
+      );
+
+      final url = response['data']?['report_url']?.toString() ?? '';
+
+      if (url.isEmpty) {
+        throw Exception('Report link not received.');
+      }
+
+      widget.ticket.reportUrl = url;
+
+      final opened = await launchUrl(
+        Uri.parse(url),
+        mode: LaunchMode.externalApplication,
+      );
+
+      if (!opened) {
+        _showMessage('Unable to open the report.');
+      }
+    } catch (e) {
+      _showMessage('Unable to open the report: ${_errorText(e)}');
+    } finally {
+      if (mounted) {
+        setState(() => _openingReport = false);
+      }
+    }
+  }
+
+  Future<void> _closeTicket() async {
+    if (!isAdmin || _closing || widget.ticket.status != 'Resolved') return;
+
+    final notesController = TextEditingController();
+
+    final notes = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          title: const Text('Close this ticket?'),
+          content: TextField(
+            controller: notesController,
+            maxLines: 3,
+            maxLength: 1000,
+            decoration: const InputDecoration(
+              labelText: 'Closure notes (optional)',
+              hintText: 'e.g. Checked with customer, all fine',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () =>
+                  Navigator.of(dialogContext).pop(notesController.text.trim()),
+              child: const Text('Close Ticket'),
+            ),
+          ],
+        );
+      },
+    );
+
+    notesController.dispose();
+
+    if (notes == null || !mounted) return;
+
+    setState(() => _closing = true);
+
+    try {
+      final response = await ApiService.post(
+        'tickets/${widget.ticket.backendId}/close',
+        body: {if (notes.isNotEmpty) 'closure_notes': notes},
+      );
+
+      if (response['success'] != true) {
+        throw Exception(response['message'] ?? 'Unable to close the ticket.');
+      }
+
+      if (!mounted) return;
+
+      final ticketData = response['data']?['ticket'];
+
+      setState(() {
+        widget.ticket
+          ..status = ticketData?['status']?.toString() ?? 'Closed'
+          ..closedAt = ticketData?['closed_at']?.toString() ??
+              DateTime.now().toString()
+          ..closureNotes = notes;
+        _status = widget.ticket.status;
+      });
+
+      _showMessage(
+        'Ticket closed. The customer has been informed.',
+        backgroundColor: const Color(0xFF20A46B),
+      );
+
+      widget.onSave(widget.ticket);
+    } catch (e) {
+      _showMessage('Unable to close the ticket: ${_errorText(e)}');
+    } finally {
+      if (mounted) {
+        setState(() => _closing = false);
+      }
+    }
+  }
+
+  // ============================================================
+  // REVISIT (SRV-49), REOPEN (SRV-48), FEEDBACK (SRV-46)
+  // ============================================================
+
+  Future<String?> _askReason(String title, String hint, String confirm) async {
+    final controller = TextEditingController();
+
+    final text = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(title),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          maxLines: 3,
+          maxLength: 500,
+          decoration: InputDecoration(
+            labelText: 'Reason',
+            hintText: hint,
+            border: const OutlineInputBorder(),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () {
+              final value = controller.text.trim();
+              if (value.length < 5) return;
+              Navigator.of(dialogContext).pop(value);
+            },
+            child: Text(confirm),
+          ),
+        ],
+      ),
+    );
+
+    controller.dispose();
+    return text;
+  }
+
+  Future<void> _requestRevisit() async {
+    if (isAdmin || _visitAction) return;
+
+    final reason = await _askReason(
+      'Need another visit?',
+      'e.g. Special part must be ordered',
+      'Next',
+    );
+    if (reason == null || !mounted) return;
+
+    // Optional suggested date for the next visit.
+    final now = DateTime.now();
+    final date = await showDatePicker(
+      context: context,
+      initialDate: now.add(const Duration(days: 1)),
+      firstDate: now,
+      lastDate: now.add(const Duration(days: 60)),
+      helpText: 'Suggest next visit date (optional)',
+    );
+    if (!mounted) return;
+
+    setState(() => _visitAction = true);
+
+    try {
+      final response = await ApiService.post(
+        'tickets/${widget.ticket.backendId}/revisit',
+        body: {
+          'reason': reason,
+          if (date != null)
+            'suggested_date':
+            '${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')} 10:00:00',
+        },
+      );
+
+      if (response['success'] != true) {
+        throw Exception(response['message'] ?? 'Unable to request a revisit.');
+      }
+
+      await _positionSubscription?.cancel();
+      _positionSubscription = null;
+
+      if (!mounted) return;
+
+      setState(() {
+        widget.ticket
+          ..status = 'Revisit'
+          ..acceptedAt = ''
+          ..journeyStartedAt = ''
+          ..checkedInAt = ''
+          ..journeyDistanceKm = ''
+          ..visitStartedAt = ''
+          ..pausedAt = ''
+          ..pauseReason = ''
+          ..pausedMinutes = 0
+          ..scheduledVisit = ''
+          ..visitCount = widget.ticket.visitCount + 1;
+        _status = widget.ticket.status;
+      });
+
+      _showMessage(
+        'Revisit requested. The admin will schedule the next visit.',
+        backgroundColor: navy,
+      );
+
+      widget.onSave(widget.ticket);
+    } catch (e) {
+      _showMessage('Unable to request a revisit: ${_errorText(e)}');
+    } finally {
+      if (mounted) setState(() => _visitAction = false);
+    }
+  }
+
+  Future<void> _reopenTicket() async {
+    if (!isAdmin || _visitAction) return;
+
+    final reason = await _askReason(
+      'Reopen this ticket?',
+      'e.g. Customer called, lock jams again',
+      'Reopen',
+    );
+    if (reason == null || !mounted) return;
+
+    setState(() => _visitAction = true);
+
+    try {
+      final response = await ApiService.post(
+        'tickets/${widget.ticket.backendId}/reopen',
+        body: {'reason': reason},
+      );
+
+      if (response['success'] != true) {
+        throw Exception(response['message'] ?? 'Unable to reopen.');
+      }
+
+      if (!mounted) return;
+
+      widget.ticket
+        ..status = response['data']?['ticket']?['status']?.toString() ?? 'Assigned'
+        ..reopenCount = widget.ticket.reopenCount + 1;
+      _status = widget.ticket.status;
+
+      _showMessage(
+        'Ticket reopened. Schedule the next visit.',
+        backgroundColor: navy,
+      );
+
+      widget.onSave(widget.ticket);
+    } catch (e) {
+      _showMessage('Unable to reopen: ${_errorText(e)}');
+    } finally {
+      if (mounted) setState(() => _visitAction = false);
+    }
+  }
+
+  // ============================================================
+  // AUTO ASSIGN (SRV-17, SRV-19) AND ESCALATION (SRV-50)
+  // ============================================================
+
+  Future<void> _autoAssign() async {
+    if (!isAdmin || _autoAssigning) return;
+
+    setState(() => _autoAssigning = true);
+
+    try {
+      final response = await ApiService.post(
+        'tickets/${widget.ticket.backendId}/auto-assign',
+      );
+      final data = response['data'];
+      if (!mounted) return;
+
+      final chosen = data?['assigned_to'];
+      widget.ticket
+        ..assignedTo = '${data?['ticket']?['assigned_to'] ?? widget.ticket.assignedTo}'
+        ..status = data?['ticket']?['status']?.toString() ?? 'Assigned';
+      _status = widget.ticket.status;
+
+      _showMessage(
+        'Assigned to ${chosen?['name'] ?? 'engineer'} (${chosen?['reason'] ?? ''}).',
+        backgroundColor: const Color(0xFF20A46B),
+      );
+
+      widget.onSave(widget.ticket);
+    } catch (e) {
+      _showMessage(_errorText(e), backgroundColor: Colors.orange);
+    } finally {
+      if (mounted) setState(() => _autoAssigning = false);
+    }
+  }
+
+  Future<void> _escalate() async {
+    if (_visitAction) return;
+
+    final note = await _askReason(
+      'Escalate this ticket?',
+      'e.g. Customer waiting for 2 days',
+      'Escalate',
+    );
+    if (note == null || !mounted) return;
+
+    setState(() => _visitAction = true);
+
+    try {
+      final response = await ApiService.post(
+        'tickets/${widget.ticket.backendId}/escalate',
+        body: {'note': note},
+      );
+      if (!mounted) return;
+
+      setState(() {
+        widget.ticket.escalationLevel = int.tryParse(
+          '${response['data']?['ticket']?['escalation_level']}',
+        ) ??
+            widget.ticket.escalationLevel + 1;
+      });
+
+      _showMessage('Escalated. Your seniors have been informed.', backgroundColor: navy);
+    } catch (e) {
+      _showMessage('Unable to escalate: ${_errorText(e)}');
+    } finally {
+      if (mounted) setState(() => _visitAction = false);
+    }
+  }
+
+  // Admin records feedback taken on a phone call.
+  Future<void> _recordFeedback() async {
+    if (!isAdmin || _visitAction) return;
+
+    final commentController = TextEditingController();
+    var rating = 0;
+
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          title: const Text('Customer feedback'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: List.generate(5, (index) {
+                  return IconButton(
+                    onPressed: () => setDialogState(() => rating = index + 1),
+                    icon: Icon(
+                      index < rating ? Icons.star_rounded : Icons.star_border_rounded,
+                      color: Colors.amber,
+                      size: 32,
+                    ),
+                  );
+                }),
+              ),
+              TextField(
+                controller: commentController,
+                maxLines: 2,
+                maxLength: 1000,
+                decoration: const InputDecoration(
+                  labelText: 'Comment (optional)',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: rating == 0
+                  ? null
+                  : () => Navigator.of(dialogContext).pop(true),
+              child: const Text('Save'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final comment = commentController.text.trim();
+    commentController.dispose();
+
+    if (result != true || !mounted) return;
+
+    setState(() => _visitAction = true);
+
+    try {
+      await ApiService.post(
+        'tickets/${widget.ticket.backendId}/feedback',
+        body: {'rating': rating, if (comment.isNotEmpty) 'comment': comment},
+      );
+
+      if (!mounted) return;
+
+      setState(() {
+        widget.ticket
+          ..feedbackRating = rating
+          ..feedbackComment = comment;
+      });
+
+      _showMessage('Feedback saved.', backgroundColor: const Color(0xFF20A46B));
+    } catch (e) {
+      _showMessage('Unable to save feedback: ${_errorText(e)}');
+    } finally {
+      if (mounted) setState(() => _visitAction = false);
+    }
+  }
+
+  // ============================================================
+  // PAUSE / RESUME WORK (SRV-30)
+  // ============================================================
+
+  Future<void> _pauseWork() async {
+    if (isAdmin || _saving || _pausing) return;
+
+    if (widget.ticket.status != 'In Progress') {
+      _showMessage('Only work that is in progress can be paused.');
+      return;
+    }
+
+    final result = await showDialog<Map<String, String>>(
+      context: context,
+      builder: (dialogContext) => const _PauseWorkDialog(reasons: _pauseReasons),
+    );
+
+    if (result == null || !mounted) return;
+
+    setState(() => _pausing = true);
+
+    try {
+      final response = await ApiService.post(
+        'tickets/${widget.ticket.backendId}/pause',
+        body: result,
+      );
+
+      if (response['success'] != true) {
+        throw Exception(response['message'] ?? 'Unable to pause work.');
+      }
+
+      if (!mounted) return;
+
+      final ticketData = response['data']?['ticket'];
+
+      // GPS is not tracked while the work is paused.
+      await _positionSubscription?.cancel();
+      _positionSubscription = null;
+
+      if (!mounted) return;
+
+      setState(() {
+        widget.ticket
+          ..status = ticketData?['status']?.toString() ?? 'On Hold'
+          ..pausedAt = ticketData?['paused_at']?.toString() ??
+              DateTime.now().toString()
+          ..pauseReason = result['reason'] ?? '';
+        _status = widget.ticket.status;
+      });
+
+      _showMessage(
+        'Work paused. The customer and admin have been informed.',
+        backgroundColor: navy,
+      );
+
+      widget.onSave(widget.ticket);
+    } catch (e) {
+      _showMessage('Unable to pause work: ${_errorText(e)}');
+    } finally {
+      if (mounted) {
+        setState(() => _pausing = false);
+      }
+    }
+  }
+
+  Future<void> _resumeWork() async {
+    if (isAdmin || _saving || _pausing) return;
+
+    if (widget.ticket.status != 'On Hold') {
+      _showMessage('Work is not paused.');
+      return;
+    }
+
+    setState(() => _pausing = true);
+
+    try {
+      final response = await ApiService.post(
+        'tickets/${widget.ticket.backendId}/resume',
+      );
+
+      if (response['success'] != true) {
+        throw Exception(response['message'] ?? 'Unable to resume work.');
+      }
+
+      if (!mounted) return;
+
+      final ticketData = response['data']?['ticket'];
+
+      setState(() {
+        widget.ticket
+          ..status = ticketData?['status']?.toString() ?? 'In Progress'
+          ..pausedAt = ''
+          ..pauseReason = ''
+          ..pausedMinutes = int.tryParse(
+              (ticketData?['paused_minutes'] ?? '').toString()) ??
+              widget.ticket.pausedMinutes;
+        _status = widget.ticket.status;
+      });
+
+      await _startTechnicianLiveTracking();
+
+      _showMessage(
+        'Work resumed.',
+        backgroundColor: const Color(0xFF20A46B),
+      );
+
+      widget.onSave(widget.ticket);
+    } catch (e) {
+      _showMessage('Unable to resume work: ${_errorText(e)}');
+    } finally {
+      if (mounted) {
+        setState(() => _pausing = false);
+      }
+    }
+  }
+
+  String _formatMinutes(int minutes) {
+    if (minutes < 60) return '$minutes min';
+    final hours = minutes ~/ 60;
+    final rest = minutes % 60;
+    return rest == 0 ? '$hours h' : '$hours h $rest min';
+  }
+
+  // ============================================================
   // COMPLETE VISIT
   // ============================================================
 
@@ -794,7 +1901,7 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
         return;
       }
 
-      if (widget.ticket.status == 'Resolved') {
+      if (widget.ticket.isCompleted) {
         _showMessage('This ticket is already resolved.');
         return;
       }
@@ -806,6 +1913,27 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
 
       if (widget.ticket.backendId <= 0) {
         _showMessage('Invalid ticket database ID.');
+        return;
+      }
+
+      if (widget.ticket.status == 'On Hold') {
+        _showMessage('Work is paused. Resume work before completing the visit.');
+        return;
+      }
+
+      // Diagnosis and before/after photos are required (SRV-33, SRV-34).
+      if (_diagnosisCategory.isEmpty) {
+        _showMessage(
+          'Select the diagnosis (problem type) before completing the visit.',
+        );
+        return;
+      }
+
+      if (!_photoTypes.values.contains('before') ||
+          !_photoTypes.values.contains('after')) {
+        _showMessage(
+          'Add at least one Before photo and one After photo before completing the visit.',
+        );
         return;
       }
 
@@ -846,21 +1974,79 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
 
       debugPrint('COMPLETE VISIT: Photo upload completed');
 
-      final response = await ApiService.post(
-        'tickets/${widget.ticket.backendId}/visit/complete',
-        body: {
-          'work_notes': _notesController.text.trim(),
-          'resolution': resolution,
-        },
-      );
+      final completionFields = <String, dynamic>{
+        'work_notes': _notesController.text.trim(),
+        'resolution': resolution,
+        'diagnosis_category': _diagnosisCategory,
+        'root_cause': _rootCauseController.text.trim(),
+      };
+
+      // Photos / notes saved offline must reach the server before completion (SRV-57).
+      await OfflineStore.flush();
+      if (!mounted) return;
+
+      // 1. Send the completion OTP to the customer (SRV-43).
+      final otpInfo = await _sendCompletionOtp(completionFields);
+      if (otpInfo == null || !mounted) return;
+
+      // 2. Engineer enters the OTP from the customer (SRV-44).
+      //    A wrong or expired OTP opens the dialog again.
+      Map<String, dynamic>? response;
+
+      while (response == null) {
+        if (!mounted) return;
+
+        final otpResult = await showDialog<Map<String, String>>(
+          context: context,
+          barrierDismissible: false,
+          builder: (dialogContext) => _CompletionOtpDialog(
+            channels: List<String>.from(
+              (otpInfo['channels'] as List?) ?? const [],
+            ),
+            maskedPhone: (otpInfo['customer_phone_masked'] ?? '').toString(),
+            expiresInMinutes:
+            int.tryParse('${otpInfo['expires_in_minutes']}') ?? 10,
+            onResend: () async {
+              final again = await _sendCompletionOtp(
+                completionFields,
+                quiet: true,
+              );
+              return again == null
+                  ? _lastOtpError
+                  : 'A new OTP has been sent to the customer.';
+            },
+          ),
+        );
+
+        if (otpResult == null || !mounted) return;
+
+        try {
+          final attempt = await ApiService.post(
+            'tickets/${widget.ticket.backendId}/visit/complete',
+            body: {...completionFields, ...otpResult},
+          );
+
+          if (attempt['success'] != true) {
+            throw Exception(
+              attempt['message'] ?? 'Unable to complete service visit.',
+            );
+          }
+
+          response = attempt;
+        } catch (e) {
+          final message = _errorText(e);
+
+          // Wrong / expired OTP: let the engineer try again.
+          if (message.contains('OTP') && mounted) {
+            _showMessage(message, backgroundColor: Colors.orange);
+            continue;
+          }
+
+          rethrow;
+        }
+      }
 
       debugPrint('COMPLETE VISIT API RESPONSE: $response');
-
-      if (response['success'] != true) {
-        throw Exception(
-          response['message'] ?? 'Unable to complete service visit.',
-        );
-      }
 
       if (!mounted) return;
 
@@ -871,9 +2057,15 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
         ..resolution =
             ticketData?['resolution']?.toString() ?? resolution
         ..photoPaths = List<String>.from(_photoPaths)
+        ..photoTypes = Map<String, String>.from(_photoTypes)
+        ..diagnosisCategory = _diagnosisCategory
+        ..rootCause = _rootCauseController.text.trim()
         ..visitCompletedAt =
             ticketData?['visit_completed_at']?.toString() ??
                 DateTime.now().toString()
+        ..otpVerified = ticketData?['otp_verified']?.toString() ?? ''
+        ..otpSkipReason = ticketData?['otp_skip_reason']?.toString() ?? ''
+        ..reportUrl = ticketData?['report_path']?.toString() ?? ''
         ..status = ticketData?['status']?.toString() ?? 'Resolved';
 
       _resolutionController.text = resolution;
@@ -907,10 +2099,26 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
     switch (status.toLowerCase()) {
       case 'resolved':
         return const Color(0xFF20A46B);
+      case 'closed':
+        return const Color(0xFF475569);
+      case 'installation':
+        return const Color(0xFF7C5CD6);
+      case 'revisit':
+        return const Color(0xFFB45309);
       case 'in progress':
         return const Color(0xFFE99A36);
       case 'assigned':
         return const Color(0xFF3976C8);
+      case 'accepted':
+        return const Color(0xFF16B8A6);
+      case 'scheduled':
+        return const Color(0xFF8066C8);
+      case 'on the way':
+        return const Color(0xFF2B8FD6);
+      case 'on site':
+        return const Color(0xFF0E9F8E);
+      case 'on hold':
+        return const Color(0xFFC2410C);
       case 'open':
         return const Color(0xFFE05252);
       default:
@@ -1010,8 +2218,9 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
 
   Widget _serviceVisitSection() {
     final ticket = widget.ticket;
-    final isResolved = ticket.status == 'Resolved';
+    final isResolved = ticket.isCompleted;
     final hasStarted = ticket.visitStartedAt.isNotEmpty;
+    final isAccepted = ticket.acceptedAt.isNotEmpty;
 
     return _sectionCard(
       margin: const EdgeInsets.only(top: 10),
@@ -1033,16 +2242,69 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
             ],
           ),
           const SizedBox(height: 16),
+          if (ticket.isInstallation) ...[
+            _readOnlyField(
+              'Product',
+              [
+                ticket.productName,
+                if (ticket.productModel.isNotEmpty) 'Model ${ticket.productModel}',
+                if (ticket.quantity > 1) 'Qty ${ticket.quantity}',
+              ].join(' · '),
+              Icons.inventory_2_outlined,
+            ),
+            if (ticket.slotDate.isNotEmpty)
+              _readOnlyField(
+                'Customer Slot',
+                '${ticket.slotDate}  ${ticket.slotWindow}',
+                Icons.access_time_rounded,
+              ),
+            if (ticket.orderRef.isNotEmpty)
+              _readOnlyField(
+                'Order Ref',
+                ticket.orderRef,
+                Icons.receipt_long_outlined,
+              ),
+          ],
           _readOnlyField(
             'Scheduled Visit',
             ticket.scheduledVisit,
             Icons.event_outlined,
           ),
+          if (ticket.journeyStartedAt.isNotEmpty)
+            _readOnlyField(
+              'Journey Started',
+              ticket.journeyStartedAt,
+              Icons.directions_car_outlined,
+            ),
+          if (ticket.checkedInAt.isNotEmpty)
+            _readOnlyField(
+              'Checked In At Site',
+              ticket.checkedInAt,
+              Icons.where_to_vote_outlined,
+            ),
+          if (ticket.journeyDistanceKm.isNotEmpty)
+            _readOnlyField(
+              'Journey Distance',
+              '${ticket.journeyDistanceKm} km',
+              Icons.route_outlined,
+            ),
           if (ticket.visitStartedAt.isNotEmpty)
             _readOnlyField(
-              'Visit Started',
+              'Work Started',
               ticket.visitStartedAt,
               Icons.play_circle_outline,
+            ),
+          if (ticket.status == 'On Hold' && ticket.pausedAt.isNotEmpty)
+            _readOnlyField(
+              'Paused Since',
+              ticket.pausedAt,
+              Icons.pause_circle_outline,
+            ),
+          if (ticket.pausedMinutes > 0)
+            _readOnlyField(
+              'Total Paused Time',
+              _formatMinutes(ticket.pausedMinutes),
+              Icons.timer_outlined,
             ),
           if (ticket.visitCompletedAt.isNotEmpty)
             _readOnlyField(
@@ -1050,7 +2312,41 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
               ticket.visitCompletedAt,
               Icons.task_alt,
             ),
-          if (isAdmin && !isResolved)
+          if (ticket.isCompleted && ticket.otpVerified.isNotEmpty)
+            _readOnlyField(
+              'Customer Confirmation',
+              ticket.otpVerified == '1'
+                  ? 'Confirmed with completion OTP'
+                  : 'Without OTP: ${ticket.otpSkipReason}',
+              Icons.verified_user_outlined,
+            ),
+          if (ticket.closedAt.isNotEmpty)
+            _readOnlyField(
+              'Closed On',
+              ticket.closureNotes.isEmpty
+                  ? ticket.closedAt
+                  : '${ticket.closedAt}\n${ticket.closureNotes}',
+              Icons.lock_outline,
+            ),
+          if (ticket.visitCount > 1 || ticket.reopenCount > 0)
+            _readOnlyField(
+              'Visit',
+              'Visit ${ticket.visitCount}'
+                  '${ticket.reopenCount > 0 ? ' · reopened ${ticket.reopenCount} time(s)' : ''}',
+              Icons.repeat_rounded,
+            ),
+          if (ticket.feedbackRating > 0)
+            _readOnlyField(
+              'Customer Feedback',
+              '${'★' * ticket.feedbackRating}${'☆' * (5 - ticket.feedbackRating)}'
+                  '${ticket.feedbackComment.isEmpty ? '' : '\n${ticket.feedbackComment}'}',
+              Icons.star_outline_rounded,
+            ),
+          // No rescheduling once the engineer has left for the site.
+          if (isAdmin &&
+              !isResolved &&
+              !const ['On The Way', 'On Site', 'In Progress', 'On Hold']
+                  .contains(ticket.status))
             _outlinedButton(
               label: ticket.scheduledVisit.isEmpty
                   ? 'Schedule Visit'
@@ -1058,24 +2354,177 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
               icon: Icons.calendar_month_rounded,
               onPressed: (_saving || _scheduling) ? null : _scheduleVisit,
             ),
-          if (!isAdmin && !isResolved && !hasStarted)
+          // Engineer must accept or reject a newly assigned job (SRV-20).
+          if (ticket.status == 'Revisit')
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.only(bottom: 10),
+              padding: const EdgeInsets.all(13),
+              decoration: BoxDecoration(
+                color: const Color(0xFFFFF4E5),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Text(
+                isAdmin
+                    ? 'Another visit is needed. Schedule it below.'
+                    : 'Another visit is needed. Waiting for the admin to schedule it.',
+                style: const TextStyle(
+                  color: Color(0xFFB45309),
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+          if (!isAdmin &&
+              !isResolved &&
+              !hasStarted &&
+              !isAccepted &&
+              ticket.status != 'Revisit') ...[
             _primaryButton(
-              label: 'Start Visit',
+              label: 'Accept Job',
+              icon: Icons.thumb_up_alt_outlined,
+              onPressed:
+              (_saving || _accepting) ? null : _acceptTicket,
+              loading: _accepting,
+              color: teal,
+            ),
+            const SizedBox(height: 10),
+            _outlinedButton(
+              label: 'Reject Job',
+              icon: Icons.thumb_down_alt_outlined,
+              onPressed:
+              (_saving || _accepting) ? null : _rejectTicket,
+            ),
+          ],
+          // Accepted -> Start Journey -> Check In -> Start Work (SRV-26, SRV-28)
+          if (!isAdmin &&
+              !isResolved &&
+              !hasStarted &&
+              isAccepted &&
+              (ticket.status == 'Accepted' || ticket.status == 'Scheduled'))
+            _primaryButton(
+              label: 'Start Journey',
+              icon: Icons.directions_car_rounded,
+              onPressed: _saving ? null : _startJourney,
+              loading: _saving,
+              color: teal,
+            ),
+          if (!isAdmin && !isResolved && ticket.status == 'On The Way')
+            _primaryButton(
+              label: 'Check In at Site',
+              icon: Icons.where_to_vote_rounded,
+              onPressed: _saving ? null : _checkIn,
+              loading: _saving,
+              color: teal,
+            ),
+          if (!isAdmin && !isResolved && !hasStarted && ticket.status == 'On Site')
+            _primaryButton(
+              label: 'Start Work',
               icon: Icons.play_arrow_rounded,
               onPressed: _saving ? null : _startVisit,
               loading: _saving,
               color: teal,
             ),
-          if (!isAdmin && !isResolved && hasStarted)
+          // Engineer cannot finish today: ask for another visit (SRV-49).
+          if (!isAdmin &&
+              const ['On Site', 'In Progress', 'On Hold'].contains(ticket.status)) ...[
+            _outlinedButton(
+              label: 'Need Another Visit',
+              icon: Icons.event_repeat_rounded,
+              onPressed: (_saving || _pausing || _visitAction)
+                  ? null
+                  : _requestRevisit,
+            ),
+            const SizedBox(height: 10),
+          ],
+          // Paused work: show the reason and a Resume button (SRV-30).
+          if (ticket.status == 'On Hold') ...[
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.only(bottom: 10),
+              padding: const EdgeInsets.all(13),
+              decoration: BoxDecoration(
+                color: const Color(0xFFFFF4E5),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.pause_circle_filled, color: Color(0xFFC2410C)),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      ticket.pauseReason.isEmpty
+                          ? 'Work paused'
+                          : 'Work paused: ${ticket.pauseReason}',
+                      style: const TextStyle(
+                        color: Color(0xFFC2410C),
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            if (!isAdmin)
+              _primaryButton(
+                label: 'Resume Work',
+                icon: Icons.play_arrow_rounded,
+                onPressed: (_saving || _pausing) ? null : _resumeWork,
+                loading: _pausing,
+                color: teal,
+              ),
+          ],
+          if (!isAdmin && !isResolved && hasStarted && ticket.status != 'On Hold') ...[
+            _outlinedButton(
+              label: 'Pause Work',
+              icon: Icons.pause_rounded,
+              onPressed: (_saving || _pausing || _completeDialogOpen)
+                  ? null
+                  : _pauseWork,
+            ),
+            const SizedBox(height: 10),
             _primaryButton(
               label: 'Complete Visit',
               icon: Icons.check_circle_outline_rounded,
-              onPressed: (_saving || _completeDialogOpen)
+              onPressed: (_saving || _pausing || _completeDialogOpen)
                   ? null
                   : _completeVisit,
               loading: _saving,
               color: teal,
             ),
+          ],
+          if (isResolved) ...[
+            _outlinedButton(
+              label: _openingReport ? 'Opening report...' : 'View Service Report',
+              icon: Icons.picture_as_pdf_outlined,
+              onPressed: _openingReport ? null : _openServiceReport,
+            ),
+            const SizedBox(height: 10),
+          ],
+          if (isAdmin && isResolved) ...[
+            if (ticket.feedbackRating == 0)
+              _outlinedButton(
+                label: 'Record Customer Feedback',
+                icon: Icons.star_outline_rounded,
+                onPressed: _visitAction ? null : _recordFeedback,
+              ),
+            const SizedBox(height: 10),
+            _outlinedButton(
+              label: 'Reopen Ticket',
+              icon: Icons.restart_alt_rounded,
+              onPressed: _visitAction ? null : _reopenTicket,
+            ),
+            const SizedBox(height: 10),
+          ],
+          if (isAdmin && ticket.status == 'Resolved') ...[
+            _primaryButton(
+              label: 'Close Ticket',
+              icon: Icons.lock_outline,
+              onPressed: _closing ? null : _closeTicket,
+              loading: _closing,
+              color: navy,
+            ),
+            const SizedBox(height: 10),
+          ],
           if (isResolved)
             Container(
               padding: const EdgeInsets.all(13),
@@ -1257,6 +2706,33 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
   // CUSTOMER LOCATION MAP
   // ============================================================
 
+  // Opens Google Maps (app or browser) with directions to the customer (SRV-25).
+  // Without a GPS pin, it searches the customer address instead.
+  Future<void> _openNavigation(double? latitude, double? longitude) async {
+    final Uri uri;
+
+    if (latitude != null && longitude != null) {
+      uri = Uri.parse(
+        'https://www.google.com/maps/dir/?api=1'
+            '&destination=$latitude,$longitude&travelmode=driving',
+      );
+    } else if (widget.ticket.property.trim().isNotEmpty) {
+      uri = Uri.parse(
+        'https://www.google.com/maps/search/?api=1'
+            '&query=${Uri.encodeQueryComponent(widget.ticket.property.trim())}',
+      );
+    } else {
+      _showMessage('Customer location or address is not available.');
+      return;
+    }
+
+    final opened = await launchUrl(uri, mode: LaunchMode.externalApplication);
+
+    if (!opened) {
+      _showMessage('Unable to open Google Maps.');
+    }
+  }
+
   Widget _customerLocationMap() {
     final latitude = widget.ticket.latitude;
     final longitude = widget.ticket.longitude;
@@ -1278,7 +2754,7 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
     final technicianPosition = _technicianPosition;
 
     final customerPoint = hasValidLocation
-        ? LatLng(latitude!, longitude!)
+        ? LatLng(latitude, longitude)
         : null;
 
     final technicianPoint = technicianPosition != null
@@ -1372,6 +2848,17 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
                       userAgentPackageName:
                       'com.example.securis_service_app',
                     ),
+                    // Route already travelled by the engineer (orange)
+                    if (_travelledRoute.length > 1)
+                      PolylineLayer(
+                        polylines: [
+                          Polyline(
+                            points: _travelledRoute,
+                            color: Colors.orange,
+                            strokeWidth: 4,
+                          ),
+                        ],
+                      ),
                     if (_routePoints.length > 1)
                       PolylineLayer(
                         polylines: [
@@ -1455,6 +2942,25 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
                     ),
                   ],
                 ),
+              if (_travelledRoute.length > 1)
+                const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.timeline,
+                      color: Colors.orange,
+                      size: 20,
+                    ),
+                    SizedBox(width: 5),
+                    Text(
+                      'Travelled route',
+                      style: TextStyle(
+                        color: textColor,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
             ],
           ),
           const SizedBox(height: 12),
@@ -1462,129 +2968,43 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
             '© MapTiler © OpenStreetMap contributors',
             style: TextStyle(fontSize: 11, color: muted),
           ),
+          // Turn-by-turn navigation in Google Maps (SRV-25)
+          const SizedBox(height: 12),
+          _outlinedButton(
+            label: 'Navigate in Google Maps',
+            icon: Icons.navigation_outlined,
+            onPressed: () => _openNavigation(
+              hasValidLocation ? latitude : null,
+              hasValidLocation ? longitude : null,
+            ),
+          ),
         ],
       ),
     );
   }
 
-  // ============================================================
-  // GET TECHNICIAN LOCATION
-  // ============================================================
-
-  Future<void> _getTechnicianCurrentLocation() async {
-    try {
-      if (!mounted) return;
-
-      setState(() {
-        _locationLoading = true;
-      });
-
-      bool serviceEnabled =
-      await Geolocator.isLocationServiceEnabled();
-
-      if (!serviceEnabled) {
-        debugPrint('GPS is disabled on this device');
-
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('Please enable GPS on your phone.'),
-            ),
-          );
-        }
-        return;
-      }
-
-      LocationPermission permission =
-      await Geolocator.checkPermission();
-
-      if (permission == LocationPermission.denied) {
-        permission = await Geolocator.requestPermission();
-      }
-
-      if (permission == LocationPermission.denied) {
-        debugPrint('Location permission denied');
-
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('Location permission is required.'),
-            ),
-          );
-        }
-        return;
-      }
-
-      if (permission == LocationPermission.deniedForever) {
-        debugPrint('Location permission permanently denied');
-
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text(
-                'Please allow location permission from app settings.',
-              ),
-            ),
-          );
-
-          await Geolocator.openAppSettings();
-        }
-        return;
-      }
-
-      Position position = await Geolocator.getCurrentPosition(
-        locationSettings: const LocationSettings(
-          accuracy: LocationAccuracy.high,
-        ),
-      );
-
-      debugPrint('TECHNICIAN LATITUDE: ${position.latitude}');
-      debugPrint('TECHNICIAN LONGITUDE: ${position.longitude}');
-
-      if (!mounted) return;
-
-      setState(() {
-        _technicianPosition = position;
-        debugPrint(
-          'TECHNICIAN POSITION UPDATED: '
-              '${position.latitude}, ${position.longitude}',
-        );
-      });
-    } catch (e) {
-      debugPrint('TECHNICIAN LOCATION ERROR: $e');
-
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Unable to get location: $e'),
-          ),
-        );
-      }
-    } finally {
-      if (mounted) {
-        setState(() {
-          _locationLoading = false;
-        });
-      }
-    }
-  }
-
-
   Future<void> _saveTechnicianLocation(Position position) async {
+    final body = <String, dynamic>{
+      'ticket_id': widget.ticket.backendId,
+      'latitude': position.latitude,
+      'longitude': position.longitude,
+      'accuracy': position.accuracy,
+    };
+
     try {
       final response = await ApiService.post(
         'technician-location/update',
-        body: {
-          'ticket_id': widget.ticket.backendId,
-          'latitude': position.latitude,
-          'longitude': position.longitude,
-          'accuracy': position.accuracy,
-        },
+        body: body,
       );
 
       debugPrint('LOCATION SAVED TO DATABASE: $response');
     } catch (e) {
       debugPrint('LOCATION API ERROR: $e');
+
+      // No internet: keep the point on the phone and send it later (SRV-57).
+      if (OfflineStore.isNetworkError(e)) {
+        await OfflineStore.enqueueLocation(body, widget.ticket.status);
+      }
     }
   }
 
@@ -1897,6 +3317,7 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
                       spacing: 8,
                       runSpacing: 8,
                       children: [
+                        if (ticket.isInstallation) _badge('Installation'),
                         _badge(ticket.priority),
                         _badge(_status),
                       ],
@@ -1915,6 +3336,34 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
                       ticket.customer,
                       Icons.person_outline,
                     ),
+                    _readOnlyField(
+                      'Phone',
+                      ticket.customerPhone,
+                      Icons.phone_outlined,
+                    ),
+                    // Call / WhatsApp the customer (SRV-21)
+                    if (ticket.customerPhone.trim().isNotEmpty) ...[
+                      Row(
+                        children: [
+                          Expanded(
+                            child: _outlinedButton(
+                              label: 'Call',
+                              icon: Icons.call_outlined,
+                              onPressed: _callCustomer,
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: _outlinedButton(
+                              label: 'WhatsApp',
+                              icon: Icons.chat_outlined,
+                              onPressed: _whatsAppCustomer,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                    ],
                     _readOnlyField(
                       'Property',
                       ticket.property,
@@ -1944,7 +3393,7 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
               _sectionCard(
                 child: isAdmin
                     ? DropdownButtonFormField<String>(
-                  value: widget.technicianNames.contains(_assignedTo)
+                  initialValue: widget.technicianNames.contains(_assignedTo)
                       ? _assignedTo
                       : 'Unassigned',
                   isExpanded: true,
@@ -1967,8 +3416,11 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
                     );
                   }).toList(),
                   onChanged: (_saving ||
+                      widget.ticket.status == 'On The Way' ||
+                      widget.ticket.status == 'On Site' ||
                       widget.ticket.status == 'In Progress' ||
-                      widget.ticket.status == 'Resolved')
+                      widget.ticket.status == 'On Hold' ||
+                      widget.ticket.isCompleted)
                       ? null
                       : (value) {
                     if (value == null) return;
@@ -2004,6 +3456,53 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
                 ),
               ),
 
+              // Auto assignment by area, skill and workload (SRV-17, SRV-19)
+              if (isAdmin &&
+                  const ['Received', 'Assigned', 'Accepted', 'Scheduled', 'Revisit']
+                      .contains(widget.ticket.status)) ...[
+                const SizedBox(height: 10),
+                _outlinedButton(
+                  label: _autoAssigning
+                      ? 'Finding engineer...'
+                      : 'Auto Assign Best Engineer',
+                  icon: Icons.auto_awesome_outlined,
+                  onPressed: _autoAssigning ? null : _autoAssign,
+                ),
+              ],
+
+              // SLA and escalation (SRV-50, SRV-51)
+              if (widget.ticket.slaDueAt.isNotEmpty &&
+                  !widget.ticket.isCompleted &&
+                  widget.ticket.status != 'Cancelled') ...[
+                _sectionTitle('SLA', Icons.timer_outlined),
+                _sectionCard(
+                  child: Column(
+                    children: [
+                      _readOnlyField(
+                        widget.ticket.slaBreached
+                            ? 'SLA Breached (was due, UTC)'
+                            : 'Resolve By (UTC)',
+                        widget.ticket.slaDueAt,
+                        widget.ticket.slaBreached
+                            ? Icons.error_outline_rounded
+                            : Icons.timer_outlined,
+                      ),
+                      if (widget.ticket.escalationLevel > 0)
+                        _readOnlyField(
+                          'Escalation',
+                          'Level ${widget.ticket.escalationLevel}',
+                          Icons.priority_high_rounded,
+                        ),
+                      _outlinedButton(
+                        label: 'Escalate',
+                        icon: Icons.campaign_outlined,
+                        onPressed: _visitAction ? null : _escalate,
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+
               // Service visit
               _sectionTitle(
                 'Service Visit',
@@ -2021,7 +3520,7 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
                     (widget.ticket.status == 'Open' ||
                         widget.ticket.status == 'Assigned')
                     ? DropdownButtonFormField<String>(
-                  value: _status == 'Assigned' ? 'Assigned' : 'Open',
+                  initialValue: _status == 'Assigned' ? 'Assigned' : 'Open',
                   isExpanded: true,
                   decoration: _inputDecoration(
                     label: 'Update Status',
@@ -2074,7 +3573,130 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
                 ),
               ),
 
+              // Checklist (SRV-31, SRV-32)
+              if (widget.ticket.backendId > 0) ...[
+                _sectionTitle(
+                  widget.ticket.isInstallation
+                      ? 'Installation Checklist'
+                      : 'Inspection Checklist',
+                  Icons.checklist_rounded,
+                ),
+                ChecklistSection(
+                  key: ValueKey('checklist-$_canEditSiteWork'),
+                  ticketId: widget.ticket.backendId,
+                  editable: _canEditSiteWork,
+                ),
+
+                // Serial number and warranty (SRV-36, SRV-37)
+                _sectionTitle(
+                  'Product & Warranty',
+                  Icons.verified_outlined,
+                ),
+                SerialWarrantySection(
+                  key: ValueKey('serial-${widget.ticket.serialNumber}'),
+                  ticketId: widget.ticket.backendId,
+                  isInstallation: widget.ticket.isInstallation,
+                  initialSerial: widget.ticket.serialNumber,
+                  productModel: widget.ticket.productModel,
+                  editable: _canEditSiteWork,
+                  onSaved: (serial) => widget.ticket.serialNumber = serial,
+                ),
+
+                // Spares (SRV-38 to SRV-40)
+                _sectionTitle('Spares', Icons.handyman_outlined),
+                SparesSection(
+                  key: ValueKey('spares-$_canEditSiteWork'),
+                  ticketId: widget.ticket.backendId,
+                  isAdmin: isAdmin,
+                  editable: _canEditSiteWork,
+                ),
+
+                // Videos and documents (SRV-35)
+                _sectionTitle('Videos & Documents', Icons.video_library_outlined),
+                AttachmentsSection(
+                  key: ValueKey('attachments-$_canEditSiteWork'),
+                  ticketId: widget.ticket.backendId,
+                  canUpload: _canEditSiteWork,
+                ),
+
+                // Paid estimate (SRV-41)
+                _sectionTitle('Estimate', Icons.request_quote_outlined),
+                EstimateSection(
+                  key: ValueKey('estimate-$_canEditSiteWork'),
+                  ticketId: widget.ticket.backendId,
+                  isAdmin: isAdmin,
+                  editable: _canEditSiteWork,
+                ),
+
+                // Product replacement (SRV-42)
+                _sectionTitle('Replacement', Icons.swap_horiz_rounded),
+                ReplacementSection(
+                  key: ValueKey('replacement-$_canEditSiteWork'),
+                  ticketId: widget.ticket.backendId,
+                  isAdmin: isAdmin,
+                  editable: _canEditSiteWork,
+                  onSerialChanged: (serial) =>
+                      setState(() => widget.ticket.serialNumber = serial),
+                ),
+              ],
+
               // Work notes
+              // Diagnosis (SRV-33)
+              _sectionTitle('Diagnosis', Icons.manage_search_rounded),
+              _sectionCard(
+                child: Column(
+                  children: [
+                    DropdownButtonFormField<String>(
+                      initialValue: _diagnosisCategory.isEmpty
+                          ? null
+                          : _diagnosisCategory,
+                      isExpanded: true,
+                      decoration: _inputDecoration(
+                        label: 'Problem Type',
+                        icon: Icons.category_outlined,
+                      ),
+                      items: [
+                        ..._diagnosisCategories,
+                        if (_diagnosisCategory.isNotEmpty &&
+                            !_diagnosisCategories.contains(_diagnosisCategory))
+                          _diagnosisCategory,
+                      ].map((category) {
+                        return DropdownMenuItem<String>(
+                          value: category,
+                          child: Text(
+                            category,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        );
+                      }).toList(),
+                      onChanged: (isAdmin ||
+                          _saving ||
+                          ticket.isCompleted)
+                          ? null
+                          : (value) {
+                        if (value == null) return;
+                        setState(() => _diagnosisCategory = value);
+                      },
+                    ),
+                    const SizedBox(height: 12),
+                    TextFormField(
+                      controller: _rootCauseController,
+                      maxLines: 3,
+                      maxLength: 1000,
+                      enabled: !isAdmin &&
+                          !_saving &&
+                          !ticket.isCompleted,
+                      decoration: _inputDecoration(
+                        label: 'Root Cause',
+                        hint: 'What caused the problem?',
+                        icon: Icons.search_rounded,
+                        alignLabelWithHint: true,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+
               _sectionTitle('Visit Notes', Icons.edit_note_rounded),
               TextFormField(
                 controller: _notesController,
@@ -2097,12 +3719,34 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
               _sectionCard(
                 child: Column(
                   children: [
-                    _outlinedButton(
-                      label: 'Select Photos',
-                      icon: Icons.add_a_photo_outlined,
-                      onPressed: (_saving || _scheduling)
-                          ? null
-                          : _pickPhotos,
+                    // Before / after photos (SRV-34)
+                    Row(
+                      children: [
+                        Expanded(
+                          child: _outlinedButton(
+                            label: 'Before Photos',
+                            icon: Icons.add_a_photo_outlined,
+                            onPressed: (_saving || _scheduling)
+                                ? null
+                                : () => _pickPhotos('before'),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: _outlinedButton(
+                            label: 'After Photos',
+                            icon: Icons.add_a_photo_outlined,
+                            onPressed: (_saving || _scheduling)
+                                ? null
+                                : () => _pickPhotos('after'),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    const Text(
+                      'At least one Before photo and one After photo are needed to complete the visit.',
+                      style: TextStyle(color: muted, fontSize: 11),
                     ),
                     if (_photoPaths.isNotEmpty) ...[
                       const SizedBox(height: 14),
@@ -2154,6 +3798,38 @@ class _TicketDetailsScreenState extends State<TicketDetailsScreen> {
                                       ),
                                     );
                                   },
+                                ),
+                              ),
+                              // Before / After label on the photo
+                              Positioned(
+                                left: 4,
+                                bottom: 4,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: (_photoTypes[path] == 'before'
+                                        ? Colors.orange
+                                        : _photoTypes[path] == 'after'
+                                        ? const Color(0xFF20A46B)
+                                        : navy)
+                                        .withValues(alpha: 0.85),
+                                    borderRadius: BorderRadius.circular(6),
+                                  ),
+                                  child: Text(
+                                    _photoTypes[path] == 'before'
+                                        ? 'Before'
+                                        : _photoTypes[path] == 'after'
+                                        ? 'After'
+                                        : 'Other',
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.w800,
+                                    ),
+                                  ),
                                 ),
                               ),
                               Positioned(
@@ -2354,6 +4030,339 @@ class _CompleteVisitDialogState extends State<_CompleteVisitDialog> {
             'Complete',
             style: TextStyle(fontWeight: FontWeight.w800),
           ),
+        ),
+      ],
+    );
+  }
+}
+
+// ============================================================
+// PAUSE WORK DIALOG (SRV-30)
+// Returns {'reason': ..., 'note': ...} or null when cancelled.
+// ============================================================
+
+class _PauseWorkDialog extends StatefulWidget {
+  const _PauseWorkDialog({required this.reasons});
+
+  final List<String> reasons;
+
+  @override
+  State<_PauseWorkDialog> createState() => _PauseWorkDialogState();
+}
+
+class _PauseWorkDialogState extends State<_PauseWorkDialog> {
+  static const Color navy = Color(0xFF172B4D);
+  static const Color teal = Color(0xFF16B8A6);
+
+  final TextEditingController _noteController = TextEditingController();
+  String _reason = '';
+  String _error = '';
+
+  @override
+  void dispose() {
+    _noteController.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final note = _noteController.text.trim();
+
+    if (_reason.isEmpty) {
+      setState(() => _error = 'Select a reason.');
+      return;
+    }
+
+    if (_reason == 'Other' && note.length < 3) {
+      setState(() => _error = 'Write the reason when you select Other.');
+      return;
+    }
+
+    Navigator.of(context).pop(<String, String>{
+      'reason': _reason,
+      if (note.isNotEmpty) 'note': note,
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(18),
+      ),
+      title: const Text(
+        'Pause work',
+        style: TextStyle(color: navy, fontWeight: FontWeight.w800),
+      ),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Why are you pausing?',
+              style: TextStyle(fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: widget.reasons.map((reason) {
+                return ChoiceChip(
+                  label: Text(reason),
+                  selected: _reason == reason,
+                  selectedColor: teal.withValues(alpha: 0.20),
+                  onSelected: (_) => setState(() {
+                    _reason = reason;
+                    _error = '';
+                  }),
+                );
+              }).toList(),
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              controller: _noteController,
+              maxLines: 2,
+              maxLength: 500,
+              decoration: InputDecoration(
+                labelText:
+                _reason == 'Other' ? 'Reason (required)' : 'Note (optional)',
+                hintText: 'e.g. Motor not available in the van',
+                border: const OutlineInputBorder(),
+              ),
+            ),
+            if (_error.isNotEmpty)
+              Text(
+                _error,
+                style: const TextStyle(color: Colors.red, fontSize: 12),
+              ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        ElevatedButton(
+          onPressed: _submit,
+          style: ElevatedButton.styleFrom(
+            backgroundColor: teal,
+            foregroundColor: Colors.white,
+          ),
+          child: const Text('Pause'),
+        ),
+      ],
+    );
+  }
+}
+
+// ============================================================
+// COMPLETION OTP DIALOG (SRV-44)
+// Returns {'otp': '1234'} or {'otp_skip_reason': '...'}; null = cancelled.
+// ============================================================
+
+class _CompletionOtpDialog extends StatefulWidget {
+  const _CompletionOtpDialog({
+    required this.channels,
+    required this.maskedPhone,
+    required this.expiresInMinutes,
+    required this.onResend,
+  });
+
+  final List<String> channels;
+  final String maskedPhone;
+  final int expiresInMinutes;
+
+  // Sends a new OTP and returns the message to show.
+  final Future<String> Function() onResend;
+
+  @override
+  State<_CompletionOtpDialog> createState() => _CompletionOtpDialogState();
+}
+
+class _CompletionOtpDialogState extends State<_CompletionOtpDialog> {
+  static const Color navy = Color(0xFF172B4D);
+  static const Color teal = Color(0xFF16B8A6);
+  static const Color muted = Color(0xFF8491A5);
+
+  final TextEditingController _otpController = TextEditingController();
+  final TextEditingController _reasonController = TextEditingController();
+
+  late bool _withoutOtp;
+  bool _resending = false;
+  String _info = '';
+  String _error = '';
+
+  @override
+  void initState() {
+    super.initState();
+    // No app and no SMS: the customer cannot receive an OTP.
+    _withoutOtp = widget.channels.isEmpty;
+  }
+
+  @override
+  void dispose() {
+    _otpController.dispose();
+    _reasonController.dispose();
+    super.dispose();
+  }
+
+  String get _sentTo {
+    final parts = <String>[
+      if (widget.channels.contains('app')) 'Customer App',
+      if (widget.channels.contains('sms'))
+        widget.maskedPhone.isEmpty ? 'SMS' : 'SMS ${widget.maskedPhone}',
+    ];
+    return parts.join(' and ');
+  }
+
+  Future<void> _resend() async {
+    setState(() {
+      _resending = true;
+      _info = '';
+      _error = '';
+    });
+
+    final message = await widget.onResend();
+
+    if (!mounted) return;
+
+    setState(() {
+      _resending = false;
+      _info = message;
+    });
+  }
+
+  void _submit() {
+    if (_withoutOtp) {
+      final reason = _reasonController.text.trim();
+
+      if (reason.length < 5) {
+        setState(() => _error = 'Write why the OTP could not be used.');
+        return;
+      }
+
+      Navigator.of(context).pop(<String, String>{'otp_skip_reason': reason});
+      return;
+    }
+
+    final otp = _otpController.text.trim();
+
+    if (!RegExp(r'^\d{4}$').hasMatch(otp)) {
+      setState(() => _error = 'Enter the 4-digit OTP.');
+      return;
+    }
+
+    Navigator.of(context).pop(<String, String>{'otp': otp});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(18),
+      ),
+      title: const Text(
+        'Customer confirmation',
+        style: TextStyle(color: navy, fontWeight: FontWeight.w800),
+      ),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (!_withoutOtp) ...[
+              Text(
+                'A 4-digit OTP was sent to the customer ($_sentTo). '
+                    'Ask the customer for it. It is valid for '
+                    '${widget.expiresInMinutes} minutes.',
+                style: const TextStyle(color: muted, height: 1.4),
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                controller: _otpController,
+                autofocus: true,
+                keyboardType: TextInputType.number,
+                maxLength: 4,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  fontSize: 24,
+                  letterSpacing: 12,
+                  fontWeight: FontWeight.w800,
+                ),
+                decoration: const InputDecoration(
+                  hintText: '----',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              Row(
+                children: [
+                  TextButton.icon(
+                    onPressed: _resending ? null : _resend,
+                    icon: const Icon(Icons.refresh_rounded, size: 18),
+                    label: Text(_resending ? 'Sending...' : 'Resend OTP'),
+                  ),
+                  const Spacer(),
+                  TextButton(
+                    onPressed: () => setState(() {
+                      _withoutOtp = true;
+                      _error = '';
+                    }),
+                    child: const Text('No OTP?'),
+                  ),
+                ],
+              ),
+            ] else ...[
+              Text(
+                widget.channels.isEmpty
+                    ? 'This customer has no Customer App or SMS, so an OTP '
+                    'cannot be sent. Write the reason; the admin will be informed.'
+                    : 'Complete without OTP only if the customer cannot get it. '
+                    'The admin will be informed.',
+                style: const TextStyle(color: muted, height: 1.4),
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                controller: _reasonController,
+                maxLines: 2,
+                maxLength: 500,
+                decoration: const InputDecoration(
+                  labelText: 'Reason',
+                  hintText: 'e.g. Customer phone is switched off',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              if (widget.channels.isNotEmpty)
+                TextButton(
+                  onPressed: () => setState(() {
+                    _withoutOtp = false;
+                    _error = '';
+                  }),
+                  child: const Text('Use OTP instead'),
+                ),
+            ],
+            if (_info.isNotEmpty)
+              Text(_info, style: const TextStyle(color: teal, fontSize: 12)),
+            if (_error.isNotEmpty)
+              Text(
+                _error,
+                style: const TextStyle(color: Colors.red, fontSize: 12),
+              ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        ElevatedButton(
+          onPressed: _submit,
+          style: ElevatedButton.styleFrom(
+            backgroundColor: teal,
+            foregroundColor: Colors.white,
+          ),
+          child: Text(_withoutOtp ? 'Complete' : 'Verify & Complete'),
         ),
       ],
     );

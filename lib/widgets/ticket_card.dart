@@ -17,10 +17,24 @@ class TicketCard extends StatelessWidget {
         return const Color(0xFFE59A24);
       case 'Assigned':
         return const Color(0xFF7960D6);
+      case 'Accepted':
+        return const Color(0xFF16B8A6);
+      case 'Scheduled':
+        return const Color(0xFF8066C8);
+      case 'On The Way':
+        return const Color(0xFF2B8FD6);
+      case 'On Site':
+        return const Color(0xFF0E9F8E);
       case 'In Progress':
         return const Color(0xFF2457D6);
+      case 'On Hold':
+        return const Color(0xFFC2410C);
       case 'Resolved':
         return const Color(0xFF209B70);
+      case 'Closed':
+        return const Color(0xFF475569);
+      case 'Revisit':
+        return const Color(0xFFB45309);
       default:
         return Colors.blueGrey;
     }
@@ -50,13 +64,44 @@ class TicketCard extends StatelessWidget {
                     ),
                   ),
                   const Spacer(),
+                  // SLA breached (SRV-51)
+                  if (ticket.slaBreached && !ticket.isCompleted) ...[
+                    const Icon(
+                      Icons.error_outline_rounded,
+                      color: Colors.redAccent,
+                      size: 18,
+                    ),
+                    const SizedBox(width: 6),
+                  ],
+                  // Installation tickets are marked (SRV-13)
+                  if (ticket.isInstallation) ...[
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF7C5CD6).withValues(alpha: 0.11),
+                        borderRadius: BorderRadius.circular(20),
+                      ),
+                      child: const Text(
+                        'Installation',
+                        style: TextStyle(
+                          color: Color(0xFF7C5CD6),
+                          fontSize: 10,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                  ],
                   Container(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 10,
                       vertical: 6,
                     ),
                     decoration: BoxDecoration(
-                      color: statusColor.withOpacity(0.11),
+                      color: statusColor.withValues(alpha: 0.11),
                       borderRadius: BorderRadius.circular(20),
                     ),
                     child: Text(

@@ -173,7 +173,7 @@ class TechnicianManagementScreen extends StatelessWidget {
                 .length;
 
             final completedJobs = technicianJobs
-                .where((ticket) => ticket.status == 'Resolved')
+                .where((ticket) => ticket.isCompleted)
                 .length;
 
             return _TechnicianCard(

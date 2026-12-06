@@ -37,9 +37,15 @@ class _RepairRequestsScreenState extends State<RepairRequestsScreen> {
     'Received',
     'Open',
     'Assigned',
+    'Accepted',
     'Scheduled',
+    'On The Way',
+    'On Site',
     'In Progress',
+    'On Hold',
+    'Revisit',
     'Resolved',
+    'Closed',
     'Cancelled',
   ];
 

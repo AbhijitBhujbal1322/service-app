@@ -21,7 +21,8 @@ class TechnicianDashboardScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     // Existing ticket count logic - unchanged.
     final inProgress = tickets
-        .where((ticket) => ticket.status == 'In Progress')
+        .where((ticket) => const ['On The Way', 'On Site', 'In Progress', 'On Hold']
+        .contains(ticket.status))
         .length;
 
     final assigned = tickets
@@ -29,7 +30,7 @@ class TechnicianDashboardScreen extends StatelessWidget {
         .length;
 
     final completed = tickets
-        .where((ticket) => ticket.status == 'Resolved')
+        .where((ticket) => ticket.isCompleted)
         .length;
 
     return Scaffold(
@@ -250,10 +251,24 @@ class _JobCard extends StatelessWidget {
     switch (ticket.status) {
       case 'Assigned':
         return const Color(0xFF4779D8);
+      case 'Accepted':
+        return const Color(0xFF16B8A6);
+      case 'Scheduled':
+        return const Color(0xFF8066C8);
+      case 'On The Way':
+        return const Color(0xFF2B8FD6);
+      case 'On Site':
+        return const Color(0xFF0E9F8E);
       case 'In Progress':
         return const Color(0xFFE69A35);
+      case 'On Hold':
+        return const Color(0xFFC2410C);
       case 'Resolved':
         return const Color(0xFF239B72);
+      case 'Closed':
+        return const Color(0xFF475569);
+      case 'Revisit':
+        return const Color(0xFFB45309);
       default:
         return const Color(0xFF64748B);
     }
